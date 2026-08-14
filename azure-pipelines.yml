@@ -1,0 +1,286 @@
+# ==============================================================================
+# Azure DevOps Pipeline: Terraform CI/CD for Azure SQL MI
+# Repository: elm-passport-cp-eu-tf
+# Path: environments/SQLMI_STG
+# Auth: ELM-AppOps-Passport-EU-SPN
+# ==============================================================================
+
+trigger:
+  branches:
+    include:
+      - feature
+      - feature/*
+      - feature-*
+      - feat/*
+      - users/*
+    exclude:
+      - main
+      - master
+  paths:
+    include:
+      - environments/SQLMI_STG/**
+      - environments/SQLMI_PRD/**
+      - azure-pipelines*.yml
+
+pr: none
+
+parameters:
+  - name: environment
+    displayName: 'Target Environment'
+    type: string
+    default: stg
+    values:
+      - stg
+      - prd
+  - name: applyChanges
+    displayName: 'Auto-Apply Terraform Changes?'
+    type: boolean
+    default: true
+  - name: terraformVersion
+    displayName: 'Terraform Version'
+    type: string
+    default: 1.15.8
+
+variables:
+  - group: ELM-AppOps-Passport-EU-SPN
+  - name: environmentFolder
+    ${{ if eq(parameters.environment, 'prd') }}:
+      value: environments/SQLMI_PRD
+    ${{ else }}:
+      value: environments/SQLMI_STG
+
+stages:
+  # ============================================================================
+  # STAGE 1: Security & Compliance Scanning (Checkov & tfsec)
+  # ============================================================================
+  - stage: SecurityScan
+    displayName: 'Security & Static Code Analysis'
+    jobs:
+      - job: ScanTerraform
+        displayName: 'Run Checkov & tfsec'
+        continueOnError: true
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.x'
+            displayName: 'Install Python for Checkov'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install checkov
+            displayName: 'Install Checkov Security Scanner'
+
+          - script: |
+              set +e
+              echo "==> Locating Terraform Directory..."
+              if [ -d "$(System.DefaultWorkingDirectory)/$(environmentFolder)" ]; then
+                TARGET_DIR="$(System.DefaultWorkingDirectory)/$(environmentFolder)"
+              elif [ -d "$(System.DefaultWorkingDirectory)/environments/SQLMI_STG" ]; then
+                TARGET_DIR="$(System.DefaultWorkingDirectory)/environments/SQLMI_STG"
+              else
+                TARGET_DIR=$(find "$(System.DefaultWorkingDirectory)" -name "main.tf" -not -path "*/.*" -exec dirname {} \; | head -n 1)
+              fi
+
+              echo "==> Running Checkov Scan on: $TARGET_DIR"
+              checkov -d "$TARGET_DIR" \
+                --framework terraform \
+                --output junitxml \
+                --output-file-path $(Common.TestResultsDirectory)/checkov-report.xml || true
+              exit 0
+            displayName: 'Execute Checkov Scan (Soft-Fail)'
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(Common.TestResultsDirectory)/checkov-report.xml'
+              testRunTitle: 'Checkov Security Scan Results'
+            displayName: 'Publish Security Scan Results'
+
+          - script: |
+              set +e
+              echo "==> Locating Terraform Directory for tfsec..."
+              if [ -d "$(System.DefaultWorkingDirectory)/$(environmentFolder)" ]; then
+                TARGET_DIR="$(System.DefaultWorkingDirectory)/$(environmentFolder)"
+              elif [ -d "$(System.DefaultWorkingDirectory)/environments/SQLMI_STG" ]; then
+                TARGET_DIR="$(System.DefaultWorkingDirectory)/environments/SQLMI_STG"
+              else
+                TARGET_DIR=$(find "$(System.DefaultWorkingDirectory)" -name "main.tf" -not -path "*/.*" -exec dirname {} \; | head -n 1)
+              fi
+
+              echo "==> Running tfsec on: $TARGET_DIR"
+              curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash || true
+              if command -v tfsec &> /dev/null; then
+                tfsec "$TARGET_DIR" --soft-fail || true
+              else
+                echo "tfsec not installed, safely bypassing..."
+              fi
+              exit 0
+            continueOnError: true
+            displayName: 'Execute tfsec Scan (Bypass on failure)'
+
+  # ============================================================================
+  # STAGE 2: Terraform Plan
+  # ============================================================================
+  - stage: Plan
+    displayName: 'Terraform Plan'
+    dependsOn: SecurityScan
+    condition: succeededOrFailed()
+    jobs:
+      - job: Plan
+        displayName: 'Plan Terraform (${{ parameters.environment }})'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            persistCredentials: true
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: ${{ parameters.terraformVersion }}
+            displayName: 'Install Terraform ${{ parameters.terraformVersion }}'
+
+          - task: Bash@3
+            displayName: 'Terraform Init, Validate & Plan'
+            inputs:
+              targetType: inline
+              script: |
+                set -euo pipefail
+
+                echo "==> Verifying Pipeline SPN Variables..."
+                for v in ARM_CLIENT_ID ARM_CLIENT_SECRET ARM_SUBSCRIPTION_ID ARM_TENANT_ID; do
+                  if [[ "${!v}" == '$('*')' || "${!v}" == '$['* || -z "${!v}" ]]; then
+                    echo "Missing or unresolved pipeline variable for $v. Check ELM-AppOps-Passport-EU-SPN variable group."
+                    exit 1
+                  fi
+                done
+
+                echo "==> Locating Directory for: $(environmentFolder)..."
+                if [ -d "$(System.DefaultWorkingDirectory)/$(environmentFolder)" ]; then
+                  TARGET_DIR="$(System.DefaultWorkingDirectory)/$(environmentFolder)"
+                elif [ -d "$(System.DefaultWorkingDirectory)/environments/SQLMI_STG" ]; then
+                  TARGET_DIR="$(System.DefaultWorkingDirectory)/environments/SQLMI_STG"
+                else
+                  TARGET_DIR=$(find "$(System.DefaultWorkingDirectory)" -name "main.tf" -not -path "*/.*" -exec dirname {} \; | head -n 1)
+                fi
+
+                if [ -z "$TARGET_DIR" ] || [ ! -d "$TARGET_DIR" ]; then
+                  echo "ERROR: Directory $(environmentFolder) not found in repo!"
+                  pwd
+                  ls -la
+                  exit 1
+                fi
+
+                echo "==> Navigating to: $TARGET_DIR"
+                cd "$TARGET_DIR"
+                ls -la
+
+                rm -rf .terraform
+                echo "==> [1/3] Running terraform init..."
+                terraform init -input=false
+
+                echo "==> [2/3] Running terraform validate..."
+                terraform validate
+
+                echo "==> [3/3] Running terraform plan..."
+                if [ -f "terraform.tfvars" ]; then
+                  terraform plan -input=false -lock-timeout=5m -out=tfplan -var-file="terraform.tfvars"
+                else
+                  terraform plan -input=false -lock-timeout=5m -out=tfplan
+                fi
+                
+                terraform show -no-color tfplan > tfplan.txt
+
+                # Copy tfplan to build_artifacts directory for pipeline publishing
+                mkdir -p "$(System.DefaultWorkingDirectory)/build_artifacts"
+                cp tfplan tfplan.txt "$(System.DefaultWorkingDirectory)/build_artifacts/"
+            env:
+              ARM_CLIENT_ID: $(armClientId)
+              ARM_CLIENT_SECRET: $(armClientSecret)
+              ARM_SUBSCRIPTION_ID: $(subscriptionId)
+              ARM_TENANT_ID: $(armTenantId)
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Plan'
+            inputs:
+              targetPath: '$(System.DefaultWorkingDirectory)/build_artifacts/tfplan'
+              artifact: tfplan-${{ parameters.environment }}
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Plan Text'
+            inputs:
+              targetPath: '$(System.DefaultWorkingDirectory)/build_artifacts/tfplan.txt'
+              artifact: tfplan-text-${{ parameters.environment }}
+
+  # ============================================================================
+  # STAGE 3: Terraform Apply
+  # ============================================================================
+  - stage: Apply
+    displayName: 'Terraform Apply'
+    dependsOn: Plan
+    condition: and(succeeded('Plan'), ${{ parameters.applyChanges }})
+    jobs:
+      - job: Apply
+        displayName: 'Apply Terraform (${{ parameters.environment }})'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            persistCredentials: true
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: ${{ parameters.terraformVersion }}
+            displayName: 'Install Terraform ${{ parameters.terraformVersion }}'
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Terraform Plan Artifact'
+            inputs:
+              artifactName: tfplan-${{ parameters.environment }}
+              targetPath: '$(System.DefaultWorkingDirectory)/build_artifacts'
+
+          - task: Bash@3
+            displayName: 'Terraform Init & Apply'
+            inputs:
+              targetType: inline
+              script: |
+                set -euo pipefail
+
+                echo "==> Verifying Pipeline SPN Variables..."
+                for v in ARM_CLIENT_ID ARM_CLIENT_SECRET ARM_SUBSCRIPTION_ID ARM_TENANT_ID; do
+                  if [[ "${!v}" == '$('*')' || "${!v}" == '$['* || -z "${!v}" ]]; then
+                    echo "Missing or unresolved pipeline variable for $v. Check ELM-AppOps-Passport-EU-SPN variable group."
+                    exit 1
+                  fi
+                done
+
+                echo "==> Locating Directory for: $(environmentFolder)..."
+                if [ -d "$(System.DefaultWorkingDirectory)/$(environmentFolder)" ]; then
+                  TARGET_DIR="$(System.DefaultWorkingDirectory)/$(environmentFolder)"
+                elif [ -d "$(System.DefaultWorkingDirectory)/environments/SQLMI_STG" ]; then
+                  TARGET_DIR="$(System.DefaultWorkingDirectory)/environments/SQLMI_STG"
+                else
+                  TARGET_DIR=$(find "$(System.DefaultWorkingDirectory)" -name "main.tf" -not -path "*/.*" -exec dirname {} \; | head -n 1)
+                fi
+
+                echo "==> Navigating to: $TARGET_DIR"
+                cd "$TARGET_DIR"
+
+                # Copy downloaded plan into directory
+                cp "$(System.DefaultWorkingDirectory)/build_artifacts/tfplan" ./tfplan
+
+                rm -rf .terraform
+                echo "==> [1/2] Initializing Terraform backend..."
+                terraform init -input=false
+
+                echo "==> [2/2] Applying Terraform plan..."
+                terraform apply -auto-approve tfplan
+            env:
+              ARM_CLIENT_ID: $(armClientId)
+              ARM_CLIENT_SECRET: $(armClientSecret)
+              ARM_SUBSCRIPTION_ID: $(subscriptionId)
+              ARM_TENANT_ID: $(armTenantId)
